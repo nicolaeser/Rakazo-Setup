@@ -2,13 +2,16 @@
 # Rakazo – installs, updates and checks the Docker Compose deployment in /opt/rakazo.
 #
 #   wget -q https://raw.githubusercontent.com/nicolaeser/Rakazo-Setup/main/generate-env.sh
-#   bash generate-env.sh [--update]
-#                               Install or update interactively: downloads docker-compose.yml, the
-#                               Caddyfile template and the Postfix hooks from GitHub, installs
-#                               them and this script in /opt/rakazo, writes .env, the optional
-#                               Postfix mail server, /etc/caddy/Caddyfile and the DNS records, then
-#                               pulls and starts the stack. Secrets and custom entries are kept,
-#                               replaced files are backed up.
+#   bash generate-env.sh        Install or change settings interactively: downloads
+#                               docker-compose.yml, the Caddyfile template and the Postfix hooks
+#                               from GitHub, installs them and this script in /opt/rakazo, writes
+#                               .env, the optional Postfix mail server, /etc/caddy/Caddyfile and the
+#                               DNS records, then pulls and starts the stack. Secrets and custom
+#                               entries are kept, replaced files are backed up.
+#   /opt/rakazo/generate-env.sh --update
+#                               The same, but every setting .env holds stays without asking: asks
+#                               only for new settings, after a warning, or before replacing a
+#                               Caddyfile of yours
 #   /opt/rakazo/generate-env.sh --owner
 #                               Create the admin account with a password (stack must be running)
 #   /opt/rakazo/generate-env.sh --check
@@ -101,9 +104,16 @@ OLD_MAIL=""        # the same for the existing deployment
 MAIL_DOMAIN=""     # domain of the mail addresses (after the @)
 MAIL_PASSWORD=""   # its SMTP password
 IPV4="" IPV6=""    # public addresses of this host, empty when unknown
+UPDATE=0           # --update: keeps every answer .env holds; asks only what is new or needs a decision
+ASK_STEP=0         # the current step asks even during --update (a setting .env does not hold yet)
+ASKED=0            # the current step has asked something during --update; it asks the rest too
+ASK_NEXT=0         # the next prompt asks even during --update (after a warning)
+LAST_PROMPT=""     # the previous prompt; when it comes again, its kept answer was refused
+HELD=""            # during --update, the current step's explanations until it asks something
+TERM_OUT=1         # the terminal's stdout while HELD collects it
 
 die()  { printf '\nError: %s\n' "$*" >&2; exit 1; }
-warn() { printf 'Warning: %s\n' "$*" >&2; }
+warn() { show_held; ASK_NEXT=1; printf 'Warning: %s\n' "$*" >&2; }
 is_in() { local x=$1 e; shift; for e; do [[ $e == "$x" ]] && return 0; done; return 1; }
 trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; printf '%s' "${s%"${s##*[![:space:]]}"}"; }
 join() { local IFS=,; printf '%s' "$*"; }
@@ -157,10 +167,46 @@ root_for() {
 
 # --- Input ---------------------------------------------------------------------------------------
 
+# show_held – the explanations a question during --update belongs to.
+show_held() {
+  [[ -n $HELD && -s $HELD ]] || return 0
+  cat "$HELD" >&"$TERM_OUT"
+  : >"$HELD"
+}
+
+# keeps_default "Question" – during --update, whether a prompt takes its default without asking.
+keeps_default() {
+  local again=0
+  [[ $1 == "$LAST_PROMPT" ]] && again=1
+  LAST_PROMPT=$1
+  ((UPDATE && !ASK_STEP && !ASKED && !ASK_NEXT && !again)) && return 0
+  ASK_NEXT=0
+  if ((UPDATE)); then ASKED=1; show_held; fi
+  return 1
+}
+
+# run_step STEP – during --update a step shows its explanations only once it asks something.
+run_step() {
+  if ((!UPDATE)); then "$1"; return; fi
+  : >"$HELD"
+  ASK_STEP=0 ASKED=0 ASK_NEXT=0 LAST_PROMPT=""
+  "$1" >>"$HELD"
+  ((!ASKED)) || show_held
+}
+
+# new_setting KEY… – a setting .env holds none of the keys of is new: --update asks for it.
+new_setting() {
+  local k
+  for k; do [[ -v CUR[$k] ]] && return 0; done
+  ASK_STEP=1
+  [[ -z $HELD ]] || : >"$HELD"
+}
+
 # ask VAR "Question" [default] – Enter keeps the default, "-" clears the field.
 ask() {
   local -n out=$1
   local reply
+  if keeps_default "$2"; then out=${3-}; return; fi
   read -r -p "$2${3:+ [$3]}: " reply || die "Input aborted."
   reply=$(trim "$reply")
   if [[ $reply == - ]]; then out=""; else out=${reply:-${3-}}; fi
@@ -170,6 +216,7 @@ ask() {
 ask_secret() {
   local -n out=$1
   local reply hint=""
+  if keeps_default "$2"; then out=${3-}; return; fi
   [[ -n ${3-} ]] && hint=" [set – Enter keeps, - removes]"
   read -r -s -p "$2$hint: " reply || die "Input aborted."
   printf '\n' >&2
@@ -180,6 +227,10 @@ ask_secret() {
 # ask_yn "Question" y|n – returns 0 for yes.
 ask_yn() {
   local reply choices=y/N
+  if keeps_default "$1"; then
+    if [[ $2 == y ]]; then return 0; fi
+    return 1
+  fi
   [[ $2 == y ]] && choices=Y/n
   while :; do
     read -r -p "$1 [$choices]: " reply || die "Input aborted."
@@ -195,6 +246,7 @@ choose() {
   local -n out=$1
   local def=$2 i reply
   shift 2
+  if keeps_default "choose: $1"; then out=$def; return; fi
   for ((i = 1; i <= $#; i++)); do printf '  %d) %s\n' "$i" "${!i}" >&2; done
   while :; do
     read -r -p "Choice [$def]: " reply || die "Input aborted."
@@ -339,6 +391,7 @@ migrate_legacy() {
   printf '  2. moves them to %s with owners and modes (postgres and app data belong to the\n' "$DEPLOY_DIR"
   printf '     container users, so this uses sudo)\n'
   printf '  3. compares owners, modes and sizes on both sides\n'
+  ASK_NEXT=1  # stops the stack and moves its data: always asked
   if ! ask_yn "Move the install now" y; then
     printf 'Nothing changed. To keep running from there: bash generate-env.sh --dir %s\n' "$LEGACY_DIR"
     exit 0
@@ -651,6 +704,7 @@ step_images() {
 # Where the images come from. Empty values in .env keep the defaults of docker-compose.yml.
 step_image_source() {
   local app computer ctag def=n
+  new_setting RAKAZO_IMAGE RAKAZO_COMPUTER_IMAGE RAKAZO_COMPUTER_IMAGE_TAG
   custom_images CUR && def=y
   NEW[RAKAZO_IMAGE]="" NEW[RAKAZO_COMPUTER_IMAGE]="" NEW[RAKAZO_COMPUTER_IMAGE_TAG]=""
   printf '\nBy default the images come from %s and %s.\n' "$DEFAULT_APP_IMAGE" "$DEFAULT_COMPUTER_IMAGE"
@@ -960,7 +1014,12 @@ step_sso() {
   printf 'Rakazo trusts the SSO email only with email_verified=true in the ID token. Microsoft Entra ID\n'
   printf 'never sends it; verified_primary_email and xms_edov are not read.\n'
   def=y
-  [[ ${CUR[OIDC_ALLOW_SIGNUP_BYPASS]:-} == true ]] || is_entra "$issuer" && def=n
+  # The answer given for this provider before; a new one is judged by its issuer.
+  if [[ $issuer == "${CUR[OIDC_ISSUER]:-}" ]]; then
+    [[ ${CUR[OIDC_ALLOW_SIGNUP_BYPASS]:-} != true ]] || def=n
+  elif is_entra "$issuer"; then
+    def=n
+  fi
   if ! ask_yn "Does the provider send email_verified=true" "$def"; then
     NEW[OIDC_ALLOW_SIGNUP_BYPASS]=true
     printf 'SSO sign-up then skips the allowlist: everyone the provider lets in can create an account.\n'
@@ -1493,6 +1552,7 @@ step_caddy() {
     printf '%s has other content:\n' "$f"
     show_diff "$f" "$content"
     ! grep -qF "${NEW[RAKAZO_HOST]} {" "$f" || def=y
+    ASK_NEXT=1  # someone's own configuration is never replaced without asking
     ask_yn "Replace it (backed up first)" "$def" || { caddy_manual "$f" "$content"; return 0; }
   fi
   caddy_write "$f" "$content" || { caddy_manual "$f" "$content"; return 0; }
@@ -1812,25 +1872,29 @@ ENCRYPTION_KEY. New values would not match (sign-in fails, stored credentials be
 Restore the old .env from its backup or delete data/ deliberately."
   fi
 
-  if [[ -f $ENV_FILE ]]; then
-    printf 'Existing .env found: values in [ ] are the current ones, secrets are kept.\n'
+  if ((UPDATE)) && [[ ! -f $ENV_FILE ]]; then
+    printf 'No .env yet, so --update runs the whole setup.\n'
+    UPDATE=0
   fi
-  printf 'Enter keeps the value in [ ], "-" clears a field.\n'
+  if ((UPDATE)); then
+    printf 'Update: the settings in .env stay. Asked is only what is new or needs a decision; to change\n'
+    printf 'settings, run %s without --update.\n' "$SELF"
+    HELD=$(mktemp "${TMPDIR:-/tmp}/rakazo-update.XXXXXX")
+    trap 'rm -f "$HELD"; [[ -z $SRC ]] || rm -rf "$SRC"' EXIT
+    exec {TERM_OUT}>&1
+  else
+    if [[ -f $ENV_FILE ]]; then
+      printf 'Existing .env found: values in [ ] are the current ones, secrets are kept.\n'
+    fi
+    printf 'Enter keeps the value in [ ], "-" clears a field.\n'
+  fi
 
-  step_images
-  step_domain
-  step_ports
-  step_computers
-  step_mail
-  step_email
-  step_bot_email
-  step_sso
-  step_directory
-  step_admins
-  step_signups
-  step_catalog
-  step_models
-  step_secrets
+  local s
+  for s in step_images step_domain step_ports step_computers step_mail step_email step_bot_email \
+    step_sso step_directory step_admins step_signups step_catalog step_models step_secrets; do
+    run_step "$s"
+  done
+  ((!UPDATE)) || printf 'Settings kept from .env.\n'
   deploy_files
   write_env
   write_postfix
@@ -2540,7 +2604,7 @@ while (($#)); do
   case $1 in
     --dir) (($# > 1)) || die "--dir needs a directory."; DEPLOY_DIR=$2; shift ;;
     --dir=*) DEPLOY_DIR=${1#*=} ;;
-    --update) ACTION="" ;;
+    --update) UPDATE=1 ;;
     --owner | --check | -h | --help) ACTION=$1 ;;
     --deactivate | --reactivate) ACTION=$1 ACCOUNT=${2-}; (($# == 1)) || shift ;;
     *) die "Unknown option: $1 (see --help)" ;;
