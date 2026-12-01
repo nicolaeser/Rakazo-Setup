@@ -2,7 +2,8 @@
 # Rakazo – installs, updates and checks the Docker Compose deployment in /opt/rakazo.
 #
 #   wget -q https://raw.githubusercontent.com/nicolaeser/Rakazo-Setup/main/generate-env.sh
-#   bash generate-env.sh        Install or update interactively: downloads docker-compose.yml, the
+#   bash generate-env.sh [--update]
+#                               Install or update interactively: downloads docker-compose.yml, the
 #                               Caddyfile template and the Postfix hooks from GitHub, installs
 #                               them and this script in /opt/rakazo, writes .env, the optional
 #                               Postfix mail server, /etc/caddy/Caddyfile and the DNS records, then
@@ -43,6 +44,9 @@ CADDY_FILE=${RAKAZO_CADDYFILE:-/etc/caddy/Caddyfile}
 ENV_FILE=.env
 DEFAULT_WEB_PORT=5173
 DEFAULT_API_PORT=3100
+# docker-compose.yml's images when RAKAZO_IMAGE or RAKAZO_COMPUTER_IMAGE is empty.
+DEFAULT_APP_IMAGE=ghcr.io/elie222/rakazo/app
+DEFAULT_COMPUTER_IMAGE=ghcr.io/elie222/rakazo/computer
 CADDY_EXAMPLE_URL=https://github.com/nicolaeser/Rakazo-Setup/blob/main/Caddyfile.example
 INBOUND_EMAIL_DOCS=https://github.com/elie222/rakazo/blob/main/docs/self-host-inbound-email.md
 # Caddy's certificates as the package stores them; Postfix mounts this folder at /tls.
@@ -63,7 +67,8 @@ MANAGED_KEYS=(
   COMPOSIO_API_KEY PIPEDREAM_CLIENT_ID PIPEDREAM_CLIENT_SECRET PIPEDREAM_PROJECT_ID PIPEDREAM_ENVIRONMENT
   PI_DEFAULT_PROVIDER PI_DEFAULT_MODEL PI_DEFAULT_CREDENTIALS OPENROUTER_API_KEY ANTHROPIC_API_KEY
   DEEPSEEK_API_KEY RAKAZO_LOCAL_MODELS_URL RAKAZO_LOCAL_MODELS RAKAZO_LOCAL_VISION_MODELS
-  RAKAZO_LOCAL_CONTEXT_WINDOW RAKAZO_LOCAL_MAX_TOKENS RAKAZO_LOCAL_MODELS_API_KEY RAKAZO_IMAGE_TAG
+  RAKAZO_LOCAL_CONTEXT_WINDOW RAKAZO_LOCAL_MAX_TOKENS RAKAZO_LOCAL_MODELS_API_KEY
+  RAKAZO_IMAGE_TAG RAKAZO_IMAGE RAKAZO_COMPUTER_IMAGE RAKAZO_COMPUTER_IMAGE_TAG
   SCIM_BEARER_TOKEN INBOUND_EMAIL_DOMAIN INBOUND_EMAIL_SECRET
   COMPOSE_PROFILES
 )
@@ -74,7 +79,6 @@ FIXED_KEYS=(
   NODE_ENV DATA_DIR WAKEUP_DRIVER AGENT_RUNTIME SANDBOX_PROVIDER SANDBOX_SUPERVISOR_URL
   CONTENT_ENCRYPTION MAX_UPLOAD_SIZE_MB API_HOST API_PORT POSTGRES_USER POSTGRES_DB
   POSTGRES_APP_PASSWORD RAKAZO_DATA_DIR RAKAZO_CREDENTIALS_DIR
-  RAKAZO_IMAGE RAKAZO_COMPUTER_IMAGE RAKAZO_COMPUTER_IMAGE_TAG
   POSTGRES_IMAGE BUSYBOX_IMAGE CADDY_IMAGE CADDYFILE_PATH CADDY_HTTP_PORT CADDY_HTTPS_PORT
   RAKAZO_WEB_BIND DOCKER_SOCKET_PATH
 )
@@ -212,6 +216,11 @@ valid_host() {
 }
 
 valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
+
+valid_tag() { [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; }
+
+# An image name without tag or digest, optionally behind a registry host and port.
+valid_image() { [[ $1 =~ ^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$ ]]; }
 
 # Is something other than this stack listening on the port? No check without ss.
 port_taken() {
@@ -496,7 +505,23 @@ deployment_model() {
 
 keep_or_new() { if [[ -n $1 ]]; then printf '%s' "$1"; else openssl rand -hex "$2"; fi; }
 
-on_edge() { [[ ${NEW[RAKAZO_IMAGE_TAG]:-} == edge ]]; }
+# edge, or sha-<commit>: one published build, which for this script means a recent one of main.
+edge_tag() { [[ $1 == edge || $1 == sha-* ]]; }
+
+on_edge() { edge_tag "${NEW[RAKAZO_IMAGE_TAG]:-}"; }
+
+# image_refs CUR|NEW – the app and computer images Compose runs with these values
+image_refs() {
+  local -n m=$1
+  printf '%s:%s, %s:%s' "${m[RAKAZO_IMAGE]:-$DEFAULT_APP_IMAGE}" "${m[RAKAZO_IMAGE_TAG]:-}" \
+    "${m[RAKAZO_COMPUTER_IMAGE]:-$DEFAULT_COMPUTER_IMAGE}" "${m[RAKAZO_COMPUTER_IMAGE_TAG]:-${m[RAKAZO_IMAGE_TAG]:-}}"
+}
+
+# Other images than the defaults, e.g. a fork's builds, or a computer tag of its own?
+custom_images() {
+  local -n m=$1
+  [[ -n ${m[RAKAZO_IMAGE]:-}${m[RAKAZO_COMPUTER_IMAGE]:-}${m[RAKAZO_COMPUTER_IMAGE_TAG]:-} ]]
+}
 
 # edge_val KEY – the new value of an edge-only key, empty when the images are not edge
 edge_val() { if on_edge; then printf '%s' "${NEW[$1]}"; fi; }
@@ -593,7 +618,7 @@ step_ports() {
 }
 
 step_images() {
-  local mode def=1 old=${CUR[RAKAZO_IMAGE_TAG]:-}
+  local mode def=1 old=${CUR[RAKAZO_IMAGE_TAG]:-} tag
   local opts=("latest – the newest release (recommended)" "edge – the current development state of main, untested")
   printf '\n== Release channel ==\n'
   printf 'edge gets every change first. Database migrations cannot be undone: going back from edge to\n'
@@ -604,12 +629,54 @@ step_images() {
     opts+=("keep $old")
     def=3
   fi
+  opts+=("another tag, e.g. sha-<commit> for one build of main")
   choose mode "$def" "${opts[@]}"
-  case $mode in 1) NEW[RAKAZO_IMAGE_TAG]=latest ;; 2) NEW[RAKAZO_IMAGE_TAG]=edge ;; 3) NEW[RAKAZO_IMAGE_TAG]=$old ;; esac
-  if [[ $old == edge && ${NEW[RAKAZO_IMAGE_TAG]} == latest ]] && pg_data_exists; then
-    warn "The database already has edge's migrations; latest may refuse to start until it catches up."
-    ask_yn "Switch to latest anyway" n || NEW[RAKAZO_IMAGE_TAG]=edge
+  if ((mode == ${#opts[@]})); then
+    while :; do
+      ask tag "Image tag" "$old"
+      valid_tag "$tag" && break
+      warn "\"$tag\" is not an image tag."
+    done
+    NEW[RAKAZO_IMAGE_TAG]=$tag
+  else
+    case $mode in 1) NEW[RAKAZO_IMAGE_TAG]=latest ;; 2) NEW[RAKAZO_IMAGE_TAG]=edge ;; 3) NEW[RAKAZO_IMAGE_TAG]=$old ;; esac
   fi
+  if [[ -n $old && $old != latest && ${NEW[RAKAZO_IMAGE_TAG]} == latest ]] && pg_data_exists; then
+    warn "The database already has the migrations of $old; latest may refuse to start until it catches up."
+    ask_yn "Switch to latest anyway" n || NEW[RAKAZO_IMAGE_TAG]=$old
+  fi
+  step_image_source
+}
+
+# Where the images come from. Empty values in .env keep the defaults of docker-compose.yml.
+step_image_source() {
+  local app computer ctag def=n
+  custom_images CUR && def=y
+  NEW[RAKAZO_IMAGE]="" NEW[RAKAZO_COMPUTER_IMAGE]="" NEW[RAKAZO_COMPUTER_IMAGE_TAG]=""
+  printf '\nBy default the images come from %s and %s.\n' "$DEFAULT_APP_IMAGE" "$DEFAULT_COMPUTER_IMAGE"
+  custom_images CUR && printf 'Currently: %s\n' "$(image_refs CUR)"
+  ask_yn "Use other images, e.g. a fork's builds" "$def" || return 0
+  while :; do
+    ask app "App image, without tag" "${CUR[RAKAZO_IMAGE]:-$DEFAULT_APP_IMAGE}"
+    valid_image "$app" && break
+    warn "\"$app\" is not an image name (lowercase, without :tag)."
+  done
+  computer=${CUR[RAKAZO_COMPUTER_IMAGE]:-$DEFAULT_COMPUTER_IMAGE}
+  # Choosing other images for the first time: the computer image likely sits next to the app's.
+  if ! custom_images CUR && [[ $app == */app ]]; then computer=${app%/app}/computer; fi
+  while :; do
+    ask computer "Computer image, without tag" "$computer"
+    valid_image "$computer" && break
+    warn "\"$computer\" is not an image name (lowercase, without :tag)."
+  done
+  while :; do
+    ask ctag "Computer image tag (empty = ${NEW[RAKAZO_IMAGE_TAG]}, as the app)" "${CUR[RAKAZO_COMPUTER_IMAGE_TAG]:-}"
+    if [[ -z $ctag ]] || valid_tag "$ctag"; then break; fi
+    warn "\"$ctag\" is not an image tag."
+  done
+  [[ $app == "$DEFAULT_APP_IMAGE" ]] || NEW[RAKAZO_IMAGE]=$app
+  [[ $computer == "$DEFAULT_COMPUTER_IMAGE" ]] || NEW[RAKAZO_COMPUTER_IMAGE]=$computer
+  [[ $ctag == "${NEW[RAKAZO_IMAGE_TAG]}" ]] || NEW[RAKAZO_COMPUTER_IMAGE_TAG]=$ctag
 }
 
 step_computers() {
@@ -1178,10 +1245,15 @@ EOF
     cat <<'EOF'
 
 # --- Images ---------------------------------------------------------------------------------------
-# latest = newest release, edge = development state of main. Apply a change or an update with
+# latest = newest release, edge = development state of main, sha-<commit> = one build of it.
+# Empty image names use ghcr.io/elie222/rakazo/app and …/computer, an empty computer tag the app's.
+# Apply a change or an update with
 EOF
     printf '# docker compose pull && docker compose up -d\n'
     env_line RAKAZO_IMAGE_TAG
+    env_line RAKAZO_IMAGE
+    env_line RAKAZO_COMPUTER_IMAGE
+    env_line RAKAZO_COMPUTER_IMAGE_TAG
     cat <<'EOF'
 
 # --- Computers ------------------------------------------------------------------------------------
@@ -1572,6 +1644,7 @@ summary() {
 
   section Summary
   row Release "${NEW[RAKAZO_IMAGE_TAG]}"
+  if custom_images NEW; then row Images "$(image_refs NEW)"; fi
   row Domain "https://${NEW[RAKAZO_HOST]}"
   row Ports "web ${NEW[RAKAZO_BIND]}:${NEW[RAKAZO_WEB_PORT]}, API ${NEW[RAKAZO_BIND]}:${NEW[RAKAZO_API_PORT]}"
   [[ -z ${NEW[TRUSTED_PROXIES]} ]] || row "Trusted proxies" "${NEW[TRUSTED_PROXIES]}"
@@ -1590,8 +1663,8 @@ summary() {
   row "App catalog" "$(case $CATALOG_MODE in 1) echo none ;; 2) echo Composio ;; 3) echo "Pipedream (${NEW[PIPEDREAM_ENVIRONMENT]})" ;; esac)"
   [[ -z $CADDY_ROW ]] || row Caddy "$CADDY_ROW"
 
-  if ((!STARTED)) && [[ -n ${CUR[RAKAZO_IMAGE_TAG]:-} && ${CUR[RAKAZO_IMAGE_TAG]} != "${NEW[RAKAZO_IMAGE_TAG]}" ]]; then
-    notes+=("Images change to ${NEW[RAKAZO_IMAGE_TAG]}: in $DEPLOY_DIR docker compose pull && docker compose up -d")
+  if ((!STARTED)) && [[ -n ${CUR[RAKAZO_IMAGE_TAG]:-} && $(image_refs CUR) != "$(image_refs NEW)" ]]; then
+    notes+=("Images change to $(image_refs NEW): in $DEPLOY_DIR docker compose pull && docker compose up -d")
   fi
   if ((PORTS_CHANGED)) && { remote_proxy NEW || ((${#CADDY_TODO[@]})); }; then
     notes+=("Ports changed: update the reverse proxy (next steps), otherwise the domain answers 502.")
@@ -1861,7 +1934,7 @@ ok()   { printf '  ok      %s\n' "$*"; }
 bad()  { printf '  ERROR   %s\n' "$*"; ERRORS=$((ERRORS + 1)); }
 hint() { printf '  note    %s\n' "$*"; }
 # For features only edge has so far: an error on edge, a note with older images.
-edge_bad() { if [[ ${CUR[RAKAZO_IMAGE_TAG]:-} == edge ]]; then bad "$@"; else hint "$@"; fi; }
+edge_bad() { if edge_tag "${CUR[RAKAZO_IMAGE_TAG]:-}"; then bad "$@"; else hint "$@"; fi; }
 
 # http_probe URL [curl options …] – prints the headers, the last 3 characters are the status
 # (000 = no connection).
@@ -2037,7 +2110,7 @@ check_mail() {
     bad "COMPOSE_PROFILES=mail, but postfix/postfix.env is missing or neither receives nor sends: $SELF"
     return 0
   fi
-  [[ $m != receive* || ${CUR[RAKAZO_IMAGE_TAG]:-} == edge ]] || bad "receiving bot email needs edge"
+  [[ $m != receive* ]] || edge_tag "${CUR[RAKAZO_IMAGE_TAG]:-}" || bad "receiving bot email needs edge"
   caddy_packaged || bad "Caddy is not the packaged service with its data in /var/lib/caddy: Postfix finds no certificate"
   [[ $(stat -c %a postfix/postfix.env) == 600 ]] || bad "postfix/postfix.env is not mode 600: chmod 600 postfix/postfix.env"
   [[ ${PF[POSTFIX_myhostname]:-} == "$host" ]] || bad "postfix/postfix.env is not for $host: $SELF"
@@ -2250,10 +2323,17 @@ check() {
   case ${CUR[RAKAZO_IMAGE_TAG]:-} in
     "" | latest) ;;
     edge) hint "images on edge: the development state of main, untested" ;;
-    *) [[ ${CUR[RAKAZO_IMAGE_TAG]} =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] ||
+    *) valid_tag "${CUR[RAKAZO_IMAGE_TAG]}" ||
          bad "RAKAZO_IMAGE_TAG \"${CUR[RAKAZO_IMAGE_TAG]}\" is not a valid image tag" ;;
   esac
-  if [[ ${CUR[RAKAZO_IMAGE_TAG]:-} != edge ]]; then
+  for k in RAKAZO_IMAGE RAKAZO_COMPUTER_IMAGE; do
+    [[ -z ${CUR[$k]:-} ]] || valid_image "${CUR[$k]}" ||
+      bad "$k \"${CUR[$k]}\" is not an image name (lowercase, without :tag)"
+  done
+  [[ -z ${CUR[RAKAZO_COMPUTER_IMAGE_TAG]:-} ]] || valid_tag "${CUR[RAKAZO_COMPUTER_IMAGE_TAG]}" ||
+    bad "RAKAZO_COMPUTER_IMAGE_TAG \"${CUR[RAKAZO_COMPUTER_IMAGE_TAG]}\" is not a valid image tag"
+  if custom_images CUR; then hint "images: $(image_refs CUR)"; fi
+  if ! edge_tag "${CUR[RAKAZO_IMAGE_TAG]:-}"; then
     for k in "${EDGE_KEYS[@]}"; do
       if [[ -n ${CUR[$k]:-} ]]; then hint "$k needs edge or a release after v0.8.0; older images ignore it"; fi
     done
@@ -2348,7 +2428,7 @@ check() {
     if [[ ${CUR[PI_DEFAULT_PROVIDER]:-} == local ]]; then
       # Images before edge send the key "local" whatever .env holds.
       key_env=()
-      [[ ${CUR[RAKAZO_IMAGE_TAG]:-} == edge ]] || key_env=(-e RAKAZO_LOCAL_MODELS_API_KEY=)
+      edge_tag "${CUR[RAKAZO_IMAGE_TAG]:-}" || key_env=(-e RAKAZO_LOCAL_MODELS_API_KEY=)
       if docker compose exec -T "${key_env[@]}" api node -e "$LOCAL_MODELS_JS" >/dev/null 2>&1; then
         ok "API reaches the model server ${CUR[RAKAZO_LOCAL_MODELS_URL]:-}"
       else
@@ -2460,6 +2540,7 @@ while (($#)); do
   case $1 in
     --dir) (($# > 1)) || die "--dir needs a directory."; DEPLOY_DIR=$2; shift ;;
     --dir=*) DEPLOY_DIR=${1#*=} ;;
+    --update) ACTION="" ;;
     --owner | --check | -h | --help) ACTION=$1 ;;
     --deactivate | --reactivate) ACTION=$1 ACCOUNT=${2-}; (($# == 1)) || shift ;;
     *) die "Unknown option: $1 (see --help)" ;;

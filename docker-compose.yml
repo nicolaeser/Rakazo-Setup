@@ -23,7 +23,7 @@ services:
       retries: 20
 
   computer:
-    image: ghcr.io/elie222/rakazo/computer:${RAKAZO_IMAGE_TAG:?}
+    image: ${RAKAZO_COMPUTER_IMAGE:-ghcr.io/elie222/rakazo/computer}:${RAKAZO_COMPUTER_IMAGE_TAG:-${RAKAZO_IMAGE_TAG:?}}
     command: ["true"]
     restart: "no"
     logging:
@@ -46,7 +46,7 @@ services:
       - ./data/web-assets:/web-assets
 
   supervisor:
-    image: ghcr.io/elie222/rakazo/app:${RAKAZO_IMAGE_TAG:?}
+    image: ${RAKAZO_IMAGE:-ghcr.io/elie222/rakazo/app}:${RAKAZO_IMAGE_TAG:?}
     restart: unless-stopped
     logging:
       driver: json-file
@@ -64,7 +64,7 @@ services:
       SUPERVISOR_PORT: "7091"
       DOCKER_SOCKET: /var/run/docker.sock
       MAX_UPLOAD_SIZE_MB: "10"
-      RAKAZO_COMPUTER_IMAGE: ghcr.io/elie222/rakazo/computer:${RAKAZO_IMAGE_TAG:?}
+      RAKAZO_COMPUTER_IMAGE: ${RAKAZO_COMPUTER_IMAGE:-ghcr.io/elie222/rakazo/computer}:${RAKAZO_COMPUTER_IMAGE_TAG:-${RAKAZO_IMAGE_TAG:?}}
       RAKAZO_COMPUTER_MEMORY: 2g
       RAKAZO_COMPUTER_CPUS: "2"
       RAKAZO_COMPUTER_PIDS_LIMIT: "2048"
@@ -91,7 +91,7 @@ services:
       retries: 20
 
   migrate:
-    image: ghcr.io/elie222/rakazo/app:${RAKAZO_IMAGE_TAG:?}
+    image: ${RAKAZO_IMAGE:-ghcr.io/elie222/rakazo/app}:${RAKAZO_IMAGE_TAG:?}
     working_dir: /app/apps/api
     command: ["pnpm", "db:deploy"]
     restart: "no"
@@ -107,7 +107,7 @@ services:
         condition: service_healthy
 
   api:
-    image: ghcr.io/elie222/rakazo/app:${RAKAZO_IMAGE_TAG:?}
+    image: ${RAKAZO_IMAGE:-ghcr.io/elie222/rakazo/app}:${RAKAZO_IMAGE_TAG:?}
     restart: unless-stopped
     logging:
       driver: json-file
@@ -156,7 +156,7 @@ services:
       retries: 20
 
   worker:
-    image: ghcr.io/elie222/rakazo/app:${RAKAZO_IMAGE_TAG:?}
+    image: ${RAKAZO_IMAGE:-ghcr.io/elie222/rakazo/app}:${RAKAZO_IMAGE_TAG:?}
     restart: unless-stopped
     logging:
       driver: json-file
@@ -199,7 +199,7 @@ services:
       start_period: 2m
 
   web:
-    image: ghcr.io/elie222/rakazo/app:${RAKAZO_IMAGE_TAG:?}
+    image: ${RAKAZO_IMAGE:-ghcr.io/elie222/rakazo/app}:${RAKAZO_IMAGE_TAG:?}
     restart: unless-stopped
     logging:
       driver: json-file
