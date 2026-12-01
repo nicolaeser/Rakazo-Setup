@@ -33,7 +33,7 @@ shopt -u patsub_replacement 2>/dev/null || true
 ARGS=("$@")
 # Where the script was started from; set when it restarts as the downloaded version.
 SCRIPT_DIR=${RAKAZO_SETUP_FROM:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)}
-SETUP_URL=${RAKAZO_SETUP_URL:-https://raw.githubusercontent.com/nicolaeser/Rakazo-Setup/main}
+SETUP_URL=${RAKAZO_SETUP_URL:-https://raw.githubusercontent.com/nicolaeser/Rakazo-Setup/testing}
 SETUP_FILES=(generate-env.sh docker-compose.yml Caddyfile.example postfix/rakazo.sh postfix/rakazo-inbound-email)
 SRC=${RAKAZO_SETUP_SRC:-}  # temporary folder with the downloaded setup files
 [[ $SRC == */rakazo-setup.* && -f $SRC/generate-env.sh ]] || SRC=""
