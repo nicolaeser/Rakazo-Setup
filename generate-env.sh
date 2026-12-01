@@ -1851,7 +1851,8 @@ EOF
   fi
 
   section Later
-  row "Update, settings" "$SELF   (current files from GitHub, then pull and start)"
+  row Update "$SELF --update   (current files from GitHub, keeps .env, then pull and start)"
+  row Settings "$SELF   (asks every setting again)"
   row Check "$SELF --check"
   if on_edge; then
     row "Lock someone out" "$SELF --deactivate EMAIL (undo with --reactivate)"
